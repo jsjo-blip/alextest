@@ -247,7 +247,8 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
     <div class="menu">
       <button class="btn" id="fileBtn" aria-haspopup="true" aria-expanded="false">파일 ▾</button>
       <div class="pop" id="filePop" hidden>
-        <label for="xlsxInput">엑셀(xlsx) 불러오기</label>
+        <button id="refreshBtn" hidden>시트에서 새로고침</button>
+        <label for="xlsxInput" id="xlsxLabel">엑셀(xlsx) 불러오기</label>
         <button id="copyCsv">현재 목록 CSV 복사</button>
         <button id="resetEdits">이 달 편집 내용 초기화</button>
       </div>
@@ -296,6 +297,8 @@ tfoot td { font-weight: 700; background: var(--surface-2); }
 <script>
 /* 빌드 시 extract_data.py 가 아래 자리표시자를 시트 데이터(JSON)로 바꾼다. */
 window.FUND_DATA = /*__FUND_DATA__*/null;
+/* 시트를 직접 읽는 환경(Apps Script 웹앱)은 window.FUND_PROVIDER 를 정의한다:
+   { listMonths() → Promise<['2026-09', …]>, loadMonth(key, force) → Promise<{sheets, source, sheetUrl, generatedAt}>, initialMonth } */
 </script>
 <script id="parser">
 /* ── 시트 파서: 매출_/지출_/자금현황_ 시트 원본 배열 → 캘린더 항목 ── */
@@ -458,21 +461,44 @@ if (typeof module !== 'undefined') module.exports = FundParser;
   const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00'); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
   const S = {
-    source: null, sheetUrl: null, generatedAt: null, months: {}, keys: [],
+    source: null, sheetUrl: null, generatedAt: null, months: {}, keys: [], raw: {}, listed: [], loading: null,
     month: null, corp: store.get('corp', '차봇모터스'), view: store.get('view', 'cal'), unit: store.get('unit', 1000000),
     sf: 'all', kf: 'all', q: '', warn: store.get('warn', 20000000),
     undo: [], sortKey: 'date', sortDir: 1,
   };
 
-  function load(data) {
-    S.months = FundParser.parse(data.sheets || {});
-    S.keys = Object.keys(S.months).sort();
-    S.source = data.source || null;
-    S.sheetUrl = data.sheetUrl || null;
-    S.generatedAt = data.generatedAt || null;
+  // replace=true 면 기존 시트를 버리고(엑셀 새로 불러오기), 아니면 시트를 합친다(월별 지연 로딩).
+  function load(data, replace) {
+    S.raw = replace ? { ...(data.sheets || {}) } : { ...S.raw, ...(data.sheets || {}) };
+    S.months = FundParser.parse(S.raw);
+    S.keys = [...new Set([...S.listed, ...Object.keys(S.months)])].sort();
+    S.source = data.source || S.source;
+    S.sheetUrl = data.sheetUrl || S.sheetUrl;
+    S.generatedAt = data.generatedAt || S.generatedAt;
     const tm = TODAY.slice(0, 7);
-    if (!S.month || !S.months[S.month]) S.month = S.months[tm] ? tm : S.keys[S.keys.length - 1];
-    S.undo = [];
+    if (!S.month || !S.keys.includes(S.month)) S.month = S.keys.includes(tm) ? tm : S.keys[S.keys.length - 1];
+    if (replace) S.undo = [];
+  }
+
+  const P = window.FUND_PROVIDER || null;
+  async function goto(key, force) {
+    if (!key) return;
+    S.month = key;
+    if (P && (force || !S.months[key])) {
+      S.loading = key;
+      render();
+      try {
+        const data = await P.loadMonth(key, !!force);
+        if (force) Object.keys(S.raw).forEach(n => { if (n.endsWith('_' + key.slice(2).replace('-', '')) || n.endsWith('_' + key.replace('-', ''))) delete S.raw[n]; });
+        load(data);
+        if (force) toast('시트에서 다시 읽었습니다');
+      } catch (err) {
+        toast('시트를 읽지 못했습니다: ' + (err && err.message ? err.message : err));
+      } finally {
+        if (S.loading === key) S.loading = null;
+      }
+    }
+    render();
   }
 
   /* ── 편집(이 브라우저에 저장) ── */
@@ -575,7 +601,8 @@ if (typeof module !== 'undefined') module.exports = FundParser;
 
   /* ── 렌더 ── */
   function render() {
-    if (!S.keys.length) return renderEmpty();
+    if (S.loading === S.month || (P && !S.months[S.month] && S.keys.length)) return renderLoading();
+    if (!S.keys.length || !S.months[S.month]) return renderEmpty();
     const mo = S.months[S.month];
     const corps = new Set(['전체']);
     if (mo.balance) Object.keys(mo.balance.corps).forEach(c => corps.add(c));
@@ -588,7 +615,7 @@ if (typeof module !== 'undefined') module.exports = FundParser;
     const ki = S.keys.indexOf(S.month);
     $('#prevM').disabled = ki <= 0;
     $('#nextM').disabled = ki >= S.keys.length - 1;
-    $('#todayBtn').disabled = !S.months[TODAY.slice(0, 7)];
+    $('#todayBtn').disabled = !S.keys.includes(TODAY.slice(0, 7));
     $('#vCal').setAttribute('aria-pressed', S.view === 'cal');
     $('#vList').setAttribute('aria-pressed', S.view === 'list');
     $('#unitSel').value = String(S.unit);
@@ -605,10 +632,26 @@ if (typeof module !== 'undefined') module.exports = FundParser;
     renderSide(items, info);
   }
 
+  function renderLoading() {
+    const [y, m] = (S.month || TODAY.slice(0, 7)).split('-');
+    $('#monthLabel').textContent = `${y}년 ${+m}월`;
+    $('#kpis').innerHTML = '';
+    $('#side').hidden = true;
+    $('#metaline').textContent = '';
+    $('#notice').hidden = true;
+    $('#viewHost').innerHTML = `<div class="emptystate"><h2>${y}년 ${+m}월 시트를 읽는 중…</h2><p>매출_·지출_·자금현황_ 시트를 불러오고 있습니다.</p></div>`;
+  }
+
   function renderEmpty() {
     $('#kpis').innerHTML = '';
     $('#side').hidden = true;
     $('#metaline').textContent = '';
+    $('#notice').hidden = true;
+    if (P) {
+      $('#viewHost').innerHTML = `<div class="emptystate"><h2>읽을 수 있는 달이 없습니다</h2>
+        <p>스프레드시트에서 자금현황_YYMM 시트를 찾지 못했습니다. Code.gs 의 SPREADSHEET_ID 와 시트 이름을 확인하세요.</p></div>`;
+      return;
+    }
     $('#viewHost').innerHTML = `<div class="emptystate">
       <h2>자금 현황 엑셀을 불러오세요</h2>
       <p>구글 시트 「자금 현황 보고」를 <b>파일 → 다운로드 → Microsoft Excel(.xlsx)</b>로 받은 뒤 불러오면
@@ -893,7 +936,7 @@ if (typeof module !== 'undefined') module.exports = FundParser;
         if (/^(매출|지출|자금현황)_(\d{4}|\d{6})$/.test(n)) sheets[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null });
       }
       if (!Object.keys(sheets).length) { toast('매출_/지출_/자금현황_ 시트를 찾지 못했습니다'); return; }
-      load({ sheets, source: file.name, generatedAt: new Date().toLocaleString('ko-KR'), sheetUrl: S.sheetUrl });
+      load({ sheets, source: file.name, generatedAt: new Date().toLocaleString('ko-KR'), sheetUrl: S.sheetUrl }, true);
       render();
       toast(`${file.name}을 불러왔습니다`);
     } catch (err) {
@@ -903,14 +946,14 @@ if (typeof module !== 'undefined') module.exports = FundParser;
 
   /* ── 이벤트 ── */
   function bind() {
-    $('#prevM').onclick = () => { const i = S.keys.indexOf(S.month); if (i > 0) { S.month = S.keys[i - 1]; render(); } };
-    $('#nextM').onclick = () => { const i = S.keys.indexOf(S.month); if (i < S.keys.length - 1) { S.month = S.keys[i + 1]; render(); } };
-    $('#todayBtn').onclick = () => { if (S.months[TODAY.slice(0, 7)]) { S.month = TODAY.slice(0, 7); render(); } };
+    $('#prevM').onclick = () => { const i = S.keys.indexOf(S.month); if (i > 0) goto(S.keys[i - 1]); };
+    $('#nextM').onclick = () => { const i = S.keys.indexOf(S.month); if (i < S.keys.length - 1) goto(S.keys[i + 1]); };
+    $('#todayBtn').onclick = () => { if (S.keys.includes(TODAY.slice(0, 7))) goto(TODAY.slice(0, 7)); };
     $('#corpSel').onchange = e => { S.corp = e.target.value; store.set('corp', S.corp); render(); };
     $('#vCal').onclick = () => { S.view = 'cal'; store.set('view', 'cal'); render(); };
     $('#vList').onclick = () => { S.view = 'list'; store.set('view', 'list'); render(); };
     $('#unitSel').onchange = e => { S.unit = +e.target.value; store.set('unit', S.unit); render(); };
-    $('#addBtn').onclick = () => S.keys.length && openEdit(null, null);
+    $('#addBtn').onclick = () => S.months[S.month] && openEdit(null, null);
     $('#undoBtn').onclick = undo;
     document.querySelectorAll('[data-sf]').forEach(b => (b.onclick = () => { S.sf = b.dataset.sf; render(); }));
     document.querySelectorAll('[data-kf]').forEach(b => (b.onclick = () => { S.kf = b.dataset.kf; render(); }));
@@ -919,6 +962,8 @@ if (typeof module !== 'undefined') module.exports = FundParser;
     const pop = $('#filePop');
     $('#fileBtn').onclick = e => { e.stopPropagation(); pop.hidden = !pop.hidden; $('#fileBtn').setAttribute('aria-expanded', !pop.hidden); };
     document.addEventListener('click', e => { if (!e.target.closest('.menu')) pop.hidden = true; });
+    if (P) { $('#refreshBtn').hidden = false; $('#xlsxLabel').hidden = true; }
+    $('#refreshBtn').onclick = () => { pop.hidden = true; goto(S.month, true); };
     $('#xlsxInput').onchange = e => { pop.hidden = true; const f = e.target.files[0]; if (f) importXlsx(f); e.target.value = ''; };
     $('#copyCsv').onclick = () => {
       pop.hidden = true;
@@ -985,7 +1030,19 @@ if (typeof module !== 'undefined') module.exports = FundParser;
   }
 
   bind();
-  if (window.FUND_DATA) load(window.FUND_DATA);
+  if (window.FUND_DATA) load(window.FUND_DATA, true);
+  if (P) {
+    S.loading = S.month = P.initialMonth || TODAY.slice(0, 7);
+    render();
+    P.listMonths().then(keys => {
+      S.listed = keys.slice().sort();
+      S.keys = S.listed.slice();
+      const want = P.initialMonth && S.keys.includes(P.initialMonth) ? P.initialMonth
+        : S.keys.includes(TODAY.slice(0, 7)) ? TODAY.slice(0, 7) : S.keys[S.keys.length - 1];
+      S.loading = null;
+      if (want) goto(want); else { S.month = null; render(); }
+    }, err => { S.loading = null; S.keys = []; render(); toast('월 목록을 읽지 못했습니다: ' + (err && err.message ? err.message : err)); });
+  }
   render();
 })();
 </script>

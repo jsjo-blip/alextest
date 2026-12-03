@@ -85,3 +85,15 @@ python fund_calendar/extract_data.py 자금현황.xlsx --embed fund_calendar/dat
 ```
 
 추출 시 은행·계좌번호·예금주 컬럼은 버립니다.
+
+### Google Apps Script 웹앱으로 쓰기
+
+시트를 직접 읽는 웹앱 버전이 `fund_calendar/apps_script/`에 있습니다. 엑셀을 내려받지 않아도 시트를 고치면 바로 반영됩니다.
+
+1. 스프레드시트에서 **확장 프로그램 → Apps Script**로 프로젝트를 만들고(또는 기존 「차봇 자금현황 캘린더」 프로젝트를 열고) `Code.gs`와 `Index.html`에 같은 이름의 파일 내용을 붙여 넣습니다.
+2. `Code.gs`의 `SPREADSHEET_ID`에 시트 주소의 `/d/<ID>/edit` 부분을 넣습니다.
+3. **배포 → 새 배포 → 웹 앱**(실행 사용자: 나, 액세스: 도메인 내 사용자 권장). 주소 뒤에 `?m=2609`를 붙이면 그 달로 열립니다.
+
+- 월 목록은 `자금현황_YYMM` 시트 기준이고, 새 달 시트를 추가하면 자동으로 나타납니다.
+- 응답 속도를 위해 60초 캐시를 쓰며, 화면의 **파일 → 시트에서 새로고침**은 캐시를 무시하고 다시 읽습니다.
+- 화면 코드는 `fund_calendar/index.html` 하나만 고치고 `python fund_calendar/build_apps_script.py`로 `apps_script/Index.html`을 다시 만듭니다.
